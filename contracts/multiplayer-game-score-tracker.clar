@@ -14,6 +14,8 @@
 (define-constant err-invalid-round (err u112))
 (define-constant err-already-spectating (err u113))
 (define-constant err-not-spectating (err u114))
+(define-constant err-achievement-not-found (err u115))
+(define-constant err-achievement-already-unlocked (err u116))
 
 (define-data-var next-game-id uint u1)
 (define-data-var next-tournament-id uint u1)
@@ -105,6 +107,41 @@
   uint
   uint
 )
+
+(define-map achievements
+  uint
+  {
+    name: (string-ascii 50),
+    description: (string-ascii 100),
+    category: (string-ascii 20),
+    requirement-type: (string-ascii 20),
+    requirement-value: uint,
+    points: uint,
+    is-active: bool
+  }
+)
+
+(define-map player-achievements
+  { player: principal, achievement-id: uint }
+  {
+    unlocked-at: uint,
+    progress: uint
+  }
+)
+
+(define-map player-achievement-stats
+  principal
+  {
+    total-points: uint,
+    total-unlocked: uint,
+    games-won: uint,
+    games-played: uint,
+    highest-score: uint,
+    total-score: uint
+  }
+)
+
+(define-data-var next-achievement-id uint u1)
 
 (define-public (create-game (name (string-ascii 50)) (max-players uint))
   (let
@@ -228,6 +265,7 @@
       })
     )
     
+    (try! (update-all-players-stats game-id leaderboard winner-principal))
     (ok winner-principal)
   )
 )
@@ -647,4 +685,166 @@
 
 (define-read-only (is-spectating (game-id uint) (spectator principal))
   (is-some (map-get? game-spectators { game-id: game-id, spectator: spectator }))
+)
+
+(define-public (create-achievement (name (string-ascii 50)) (description (string-ascii 100)) (category (string-ascii 20)) (requirement-type (string-ascii 20)) (requirement-value uint) (points uint))
+  (let
+    (
+      (achievement-id (var-get next-achievement-id))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> (len name) u0) err-invalid-game-state)
+    (asserts! (> points u0) err-invalid-game-state)
+    
+    (map-set achievements achievement-id {
+      name: name,
+      description: description,
+      category: category,
+      requirement-type: requirement-type,
+      requirement-value: requirement-value,
+      points: points,
+      is-active: true
+    })
+    
+    (var-set next-achievement-id (+ achievement-id u1))
+    (ok achievement-id)
+  )
+)
+
+(define-public (unlock-achievement (player principal) (achievement-id uint))
+  (let
+    (
+      (achievement (unwrap! (map-get? achievements achievement-id) err-achievement-not-found))
+      (existing-unlock (map-get? player-achievements { player: player, achievement-id: achievement-id }))
+      (player-stats (default-to { total-points: u0, total-unlocked: u0, games-won: u0, games-played: u0, highest-score: u0, total-score: u0 } (map-get? player-achievement-stats player)))
+      (current-block stacks-block-height)
+    )
+    (asserts! (get is-active achievement) err-achievement-not-found)
+    (asserts! (is-none existing-unlock) err-achievement-already-unlocked)
+    
+    (map-set player-achievements 
+      { player: player, achievement-id: achievement-id }
+      {
+        unlocked-at: current-block,
+        progress: (get requirement-value achievement)
+      }
+    )
+    
+    (map-set player-achievement-stats player
+      (merge player-stats {
+        total-points: (+ (get total-points player-stats) (get points achievement)),
+        total-unlocked: (+ (get total-unlocked player-stats) u1)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (update-player-stats (player principal) (games-won uint) (games-played uint) (score uint))
+  (let
+    (
+      (current-stats (default-to { total-points: u0, total-unlocked: u0, games-won: u0, games-played: u0, highest-score: u0, total-score: u0 } (map-get? player-achievement-stats player)))
+      (new-highest-score (if (> score (get highest-score current-stats)) score (get highest-score current-stats)))
+    )
+    (map-set player-achievement-stats player
+      (merge current-stats {
+        games-won: (+ (get games-won current-stats) games-won),
+        games-played: (+ (get games-played current-stats) games-played),
+        highest-score: new-highest-score,
+        total-score: (+ (get total-score current-stats) score)
+      })
+    )
+    
+    (try! (check-and-unlock-achievements player))
+    (ok true)
+  )
+)
+
+(define-private (check-and-unlock-achievements (player principal))
+  (let
+    (
+      (player-stats (default-to { total-points: u0, total-unlocked: u0, games-won: u0, games-played: u0, highest-score: u0, total-score: u0 } (map-get? player-achievement-stats player)))
+    )
+    (try! (check-achievement-unlock player u1 "games-won" (get games-won player-stats)))
+    (try! (check-achievement-unlock player u2 "games-played" (get games-played player-stats)))
+    (try! (check-achievement-unlock player u3 "highest-score" (get highest-score player-stats)))
+    (try! (check-achievement-unlock player u4 "total-score" (get total-score player-stats)))
+    (ok true)
+  )
+)
+
+(define-private (check-achievement-unlock (player principal) (achievement-id uint) (requirement-type (string-ascii 20)) (current-value uint))
+  (let
+    (
+      (achievement (map-get? achievements achievement-id))
+      (existing-unlock (map-get? player-achievements { player: player, achievement-id: achievement-id }))
+    )
+    (match achievement
+      ach (if (and 
+                (is-none existing-unlock)
+                (get is-active ach)
+                (is-eq (get requirement-type ach) requirement-type)
+                (>= current-value (get requirement-value ach)))
+              (begin
+                (try! (unlock-achievement player achievement-id))
+                (ok true))
+              (ok false))
+      (ok false))
+  )
+)
+
+(define-public (initialize-default-achievements)
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (try! (create-achievement "First Victory" "Win your first game" "milestone" "games-won" u1 u100))
+    (try! (create-achievement "Gaming Veteran" "Win 10 games" "milestone" "games-won" u10 u500))
+    (try! (create-achievement "Champion" "Win 50 games" "milestone" "games-won" u50 u2000))
+    (try! (create-achievement "Rookie Player" "Play 5 games" "participation" "games-played" u5 u50))
+    (try! (create-achievement "Active Gamer" "Play 25 games" "participation" "games-played" u25 u200))
+    (try! (create-achievement "Gaming Enthusiast" "Play 100 games" "participation" "games-played" u100 u800))
+    (try! (create-achievement "High Scorer" "Achieve a score of 10000" "performance" "highest-score" u10000 u300))
+    (try! (create-achievement "Score Master" "Achieve a score of 50000" "performance" "highest-score" u50000 u1000))
+    (try! (create-achievement "Point Accumulator" "Accumulate 100000 total points" "performance" "total-score" u100000 u600))
+    (try! (create-achievement "Point Legend" "Accumulate 1000000 total points" "performance" "total-score" u1000000 u3000))
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-achievement (achievement-id uint))
+  (map-get? achievements achievement-id)
+)
+
+(define-read-only (get-player-achievement (player principal) (achievement-id uint))
+  (map-get? player-achievements { player: player, achievement-id: achievement-id })
+)
+
+(define-read-only (get-player-stats (player principal))
+  (map-get? player-achievement-stats player)
+)
+
+(define-read-only (has-achievement (player principal) (achievement-id uint))
+  (is-some (map-get? player-achievements { player: player, achievement-id: achievement-id }))
+)
+
+(define-read-only (get-total-achievements)
+  (- (var-get next-achievement-id) u1)
+)
+
+(define-private (update-all-players-stats (game-id uint) (leaderboard (list 20 { player: principal, score: uint })) (winner (optional principal)))
+  (let
+    (
+      (game (unwrap! (map-get? games game-id) err-not-found))
+    )
+    (try! (update-winner-stats winner))
+    (ok true)
+  )
+)
+
+(define-private (update-winner-stats (winner (optional principal)))
+  (match winner
+    w (update-player-stats w u1 u1 u0)
+    (ok true))
 )
