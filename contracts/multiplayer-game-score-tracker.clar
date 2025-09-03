@@ -16,6 +16,8 @@
 (define-constant err-not-spectating (err u114))
 (define-constant err-achievement-not-found (err u115))
 (define-constant err-achievement-already-unlocked (err u116))
+(define-constant err-invalid-rating (err u117))
+(define-constant err-rating-not-found (err u118))
 
 (define-data-var next-game-id uint u1)
 (define-data-var next-tournament-id uint u1)
@@ -142,6 +144,41 @@
 )
 
 (define-data-var next-achievement-id uint u1)
+
+(define-map player-ratings
+  principal
+  {
+    current-rating: uint,
+    peak-rating: uint,
+    games-played: uint,
+    wins: uint,
+    losses: uint,
+    win-streak: uint,
+    longest-streak: uint,
+    last-updated: uint,
+    skill-tier: (string-ascii 15)
+  }
+)
+
+(define-map rating-history
+  { player: principal, game-id: uint }
+  {
+    rating-before: uint,
+    rating-after: uint,
+    rating-change: int,
+    opponent-rating: uint,
+    result: (string-ascii 10)
+  }
+)
+
+(define-map skill-tier-thresholds
+  (string-ascii 15)
+  {
+    min-rating: uint,
+    max-rating: uint,
+    tier-index: uint
+  }
+)
 
 (define-public (create-game (name (string-ascii 50)) (max-players uint))
   (let
@@ -839,12 +876,198 @@
       (game (unwrap! (map-get? games game-id) err-not-found))
     )
     (try! (update-winner-stats winner))
+    (try! (update-rating-for-game game-id winner leaderboard))
     (ok true)
   )
+)
+
+(define-private (update-rating-for-game (game-id uint) (winner (optional principal)) (leaderboard (list 20 { player: principal, score: uint })))
+  (match winner
+    w (if (>= (len leaderboard) u2)
+        (let
+          (
+            (loser-entry (element-at leaderboard u1))
+          )
+          (match loser-entry
+            loser (update-player-rating w (get player loser) game-id)
+            (ok true)))
+        (ok true))
+    (ok true))
 )
 
 (define-private (update-winner-stats (winner (optional principal)))
   (match winner
     w (update-player-stats w u1 u1 u0)
     (ok true))
+)
+
+(define-public (initialize-skill-tiers)
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set skill-tier-thresholds "Bronze" { min-rating: u0, max-rating: u1199, tier-index: u1 })
+    (map-set skill-tier-thresholds "Silver" { min-rating: u1200, max-rating: u1599, tier-index: u2 })
+    (map-set skill-tier-thresholds "Gold" { min-rating: u1600, max-rating: u1999, tier-index: u3 })
+    (map-set skill-tier-thresholds "Platinum" { min-rating: u2000, max-rating: u2399, tier-index: u4 })
+    (map-set skill-tier-thresholds "Diamond" { min-rating: u2400, max-rating: u2799, tier-index: u5 })
+    (map-set skill-tier-thresholds "Master" { min-rating: u2800, max-rating: u3199, tier-index: u6 })
+    (map-set skill-tier-thresholds "Grandmaster" { min-rating: u3200, max-rating: u999999, tier-index: u7 })
+    
+    (ok true)
+  )
+)
+
+(define-public (initialize-player-rating (player principal))
+  (let
+    (
+      (existing-rating (map-get? player-ratings player))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-none existing-rating) err-already-exists)
+    
+    (map-set player-ratings player {
+      current-rating: u1200,
+      peak-rating: u1200,
+      games-played: u0,
+      wins: u0,
+      losses: u0,
+      win-streak: u0,
+      longest-streak: u0,
+      last-updated: current-block,
+      skill-tier: "Silver"
+    })
+    
+    (ok true)
+  )
+)
+
+(define-public (update-player-rating (winner principal) (loser principal) (game-id uint))
+  (let
+    (
+      (winner-rating (default-to { current-rating: u1200, peak-rating: u1200, games-played: u0, wins: u0, losses: u0, win-streak: u0, longest-streak: u0, last-updated: u0, skill-tier: "Silver" } (map-get? player-ratings winner)))
+      (loser-rating (default-to { current-rating: u1200, peak-rating: u1200, games-played: u0, wins: u0, losses: u0, win-streak: u0, longest-streak: u0, last-updated: u0, skill-tier: "Silver" } (map-get? player-ratings loser)))
+      (rating-change (calculate-elo-change (get current-rating winner-rating) (get current-rating loser-rating) true))
+      (current-block stacks-block-height)
+    )
+    (unwrap! (update-winner-rating winner winner-rating rating-change current-block game-id (get current-rating loser-rating)) err-invalid-rating)
+    (unwrap! (update-loser-rating loser loser-rating rating-change current-block game-id (get current-rating winner-rating)) err-invalid-rating)
+    (ok true)
+  )
+)
+
+(define-private (update-winner-rating (player principal) (current-stats { current-rating: uint, peak-rating: uint, games-played: uint, wins: uint, losses: uint, win-streak: uint, longest-streak: uint, last-updated: uint, skill-tier: (string-ascii 15) }) (rating-change uint) (current-block uint) (game-id uint) (opponent-rating uint))
+  (let
+    (
+      (new-rating (+ (get current-rating current-stats) rating-change))
+      (new-peak (if (> new-rating (get peak-rating current-stats)) new-rating (get peak-rating current-stats)))
+      (new-streak (+ (get win-streak current-stats) u1))
+      (new-longest (if (> new-streak (get longest-streak current-stats)) new-streak (get longest-streak current-stats)))
+      (new-tier (get-skill-tier new-rating))
+    )
+    (map-set player-ratings player
+      (merge current-stats {
+        current-rating: new-rating,
+        peak-rating: new-peak,
+        games-played: (+ (get games-played current-stats) u1),
+        wins: (+ (get wins current-stats) u1),
+        win-streak: new-streak,
+        longest-streak: new-longest,
+        last-updated: current-block,
+        skill-tier: new-tier
+      })
+    )
+    
+    (map-set rating-history { player: player, game-id: game-id } {
+      rating-before: (get current-rating current-stats),
+      rating-after: new-rating,
+      rating-change: (to-int rating-change),
+      opponent-rating: opponent-rating,
+      result: "win"
+    })
+    
+    (ok true)
+  )
+)
+
+(define-private (update-loser-rating (player principal) (current-stats { current-rating: uint, peak-rating: uint, games-played: uint, wins: uint, losses: uint, win-streak: uint, longest-streak: uint, last-updated: uint, skill-tier: (string-ascii 15) }) (rating-change uint) (current-block uint) (game-id uint) (opponent-rating uint))
+  (let
+    (
+      (new-rating (if (>= (get current-rating current-stats) rating-change) (- (get current-rating current-stats) rating-change) u0))
+      (new-tier (get-skill-tier new-rating))
+    )
+    (map-set player-ratings player
+      (merge current-stats {
+        current-rating: new-rating,
+        games-played: (+ (get games-played current-stats) u1),
+        losses: (+ (get losses current-stats) u1),
+        win-streak: u0,
+        last-updated: current-block,
+        skill-tier: new-tier
+      })
+    )
+    
+    (map-set rating-history { player: player, game-id: game-id } {
+      rating-before: (get current-rating current-stats),
+      rating-after: new-rating,
+      rating-change: (- (to-int rating-change)),
+      opponent-rating: opponent-rating,
+      result: "loss"
+    })
+    
+    (ok true)
+  )
+)
+
+(define-private (calculate-elo-change (winner-rating uint) (loser-rating uint) (winner-won bool))
+  (let
+    (
+      (rating-diff (if (>= winner-rating loser-rating) (- winner-rating loser-rating) (- loser-rating winner-rating)))
+      (k-factor u32)
+      (expected-score (if (>= winner-rating loser-rating)
+                        (+ u500 (/ (* rating-diff u400) (+ rating-diff u400)))
+                        (- u500 (/ (* rating-diff u400) (+ rating-diff u400)))))
+      (actual-score (if winner-won u1000 u0))
+      (change-raw (/ (* k-factor (if (>= actual-score expected-score) (- actual-score expected-score) (- expected-score actual-score))) u1000))
+    )
+    (if (< change-raw u5) u5 change-raw)
+  )
+)
+
+(define-private (get-skill-tier (rating uint))
+  (if (< rating u1200) "Bronze"
+    (if (< rating u1600) "Silver"
+      (if (< rating u2000) "Gold"
+        (if (< rating u2400) "Platinum"
+          (if (< rating u2800) "Diamond"
+            (if (< rating u3200) "Master"
+              "Grandmaster"))))))
+)
+
+(define-read-only (get-player-rating (player principal))
+  (map-get? player-ratings player)
+)
+
+(define-read-only (get-rating-history (player principal) (game-id uint))
+  (map-get? rating-history { player: player, game-id: game-id })
+)
+
+(define-read-only (get-skill-tier-info (tier-name (string-ascii 15)))
+  (map-get? skill-tier-thresholds tier-name)
+)
+
+(define-read-only (calculate-win-rate (player principal))
+  (match (map-get? player-ratings player)
+    rating-data (let
+                  (
+                    (total-games (get games-played rating-data))
+                    (wins (get wins rating-data))
+                  )
+                  (if (> total-games u0)
+                    (some (/ (* wins u100) total-games))
+                    none))
+    none)
+)
+
+(define-read-only (get-rating-leaderboard (limit uint))
+  (ok "Rating leaderboard functionality requires off-chain indexing")
 )
