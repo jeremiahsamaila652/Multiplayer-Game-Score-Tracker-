@@ -18,9 +18,15 @@
 (define-constant err-achievement-already-unlocked (err u116))
 (define-constant err-invalid-rating (err u117))
 (define-constant err-rating-not-found (err u118))
+(define-constant err-challenge-not-found (err u119))
+(define-constant err-challenge-expired (err u120))
+(define-constant err-challenge-already-responded (err u121))
+(define-constant err-cannot-challenge-self (err u122))
+(define-constant err-invalid-expiration (err u123))
 
 (define-data-var next-game-id uint u1)
 (define-data-var next-tournament-id uint u1)
+(define-data-var next-challenge-id uint u1)
 
 (define-map games
   uint
@@ -177,6 +183,37 @@
     min-rating: uint,
     max-rating: uint,
     tier-index: uint
+  }
+)
+
+(define-map player-challenges
+  uint
+  {
+    challenger: principal,
+    opponent: principal,
+    game-name: (string-ascii 50),
+    max-players: uint,
+    created-at: uint,
+    expires-at: uint,
+    status: (string-ascii 15),
+    created-game-id: (optional uint),
+    responded-at: (optional uint)
+  }
+)
+
+(define-map player-active-challenges
+  principal
+  (list 10 uint)
+)
+
+(define-map player-challenge-history
+  principal
+  {
+    total-sent: uint,
+    total-received: uint,
+    total-accepted: uint,
+    total-declined: uint,
+    total-expired: uint
   }
 )
 
@@ -1070,4 +1107,184 @@
 
 (define-read-only (get-rating-leaderboard (limit uint))
   (ok "Rating leaderboard functionality requires off-chain indexing")
+)
+
+(define-public (create-challenge (opponent principal) (game-name (string-ascii 50)) (max-players uint) (expiration-blocks uint))
+  (let
+    (
+      (challenge-id (var-get next-challenge-id))
+      (current-block stacks-block-height)
+      (expires-at (+ current-block expiration-blocks))
+      (challenger-challenges (default-to (list) (map-get? player-active-challenges tx-sender)))
+      (opponent-challenges (default-to (list) (map-get? player-active-challenges opponent)))
+      (challenger-history (default-to { total-sent: u0, total-received: u0, total-accepted: u0, total-declined: u0, total-expired: u0 } (map-get? player-challenge-history tx-sender)))
+    )
+    (asserts! (not (is-eq tx-sender opponent)) err-cannot-challenge-self)
+    (asserts! (> expiration-blocks u0) err-invalid-expiration)
+    (asserts! (> (len game-name) u0) err-invalid-game-state)
+    (asserts! (>= max-players u2) err-invalid-game-state)
+    
+    (map-set player-challenges challenge-id {
+      challenger: tx-sender,
+      opponent: opponent,
+      game-name: game-name,
+      max-players: max-players,
+      created-at: current-block,
+      expires-at: expires-at,
+      status: "pending",
+      created-game-id: none,
+      responded-at: none
+    })
+    
+    (map-set player-active-challenges tx-sender
+      (unwrap! (as-max-len? (append challenger-challenges challenge-id) u10) err-invalid-game-state)
+    )
+    
+    (map-set player-active-challenges opponent
+      (unwrap! (as-max-len? (append opponent-challenges challenge-id) u10) err-invalid-game-state)
+    )
+    
+    (map-set player-challenge-history tx-sender
+      (merge challenger-history { total-sent: (+ (get total-sent challenger-history) u1) })
+    )
+    
+    (var-set next-challenge-id (+ challenge-id u1))
+    (ok challenge-id)
+  )
+)
+
+(define-public (accept-challenge (challenge-id uint))
+  (let
+    (
+      (challenge (unwrap! (map-get? player-challenges challenge-id) err-challenge-not-found))
+      (current-block stacks-block-height)
+      (opponent-history (default-to { total-sent: u0, total-received: u0, total-accepted: u0, total-declined: u0, total-expired: u0 } (map-get? player-challenge-history tx-sender)))
+      (game-id (var-get next-game-id))
+    )
+    (asserts! (is-eq (get opponent challenge) tx-sender) err-not-authorized)
+    (asserts! (is-eq (get status challenge) "pending") err-challenge-already-responded)
+    (asserts! (<= current-block (get expires-at challenge)) err-challenge-expired)
+    
+    (try! (create-game (get game-name challenge) (get max-players challenge)))
+    
+    (try! (join-game game-id))
+    
+    (map-set player-challenges challenge-id
+      (merge challenge {
+        status: "accepted",
+        responded-at: (some current-block),
+        created-game-id: (some game-id)
+      })
+    )
+    
+    (map-set player-challenge-history tx-sender
+      (merge opponent-history {
+        total-received: (+ (get total-received opponent-history) u1),
+        total-accepted: (+ (get total-accepted opponent-history) u1)
+      })
+    )
+    
+    (ok game-id)
+  )
+)
+
+(define-public (decline-challenge (challenge-id uint))
+  (let
+    (
+      (challenge (unwrap! (map-get? player-challenges challenge-id) err-challenge-not-found))
+      (current-block stacks-block-height)
+      (opponent-history (default-to { total-sent: u0, total-received: u0, total-accepted: u0, total-declined: u0, total-expired: u0 } (map-get? player-challenge-history tx-sender)))
+    )
+    (asserts! (is-eq (get opponent challenge) tx-sender) err-not-authorized)
+    (asserts! (is-eq (get status challenge) "pending") err-challenge-already-responded)
+    
+    (map-set player-challenges challenge-id
+      (merge challenge {
+        status: "declined",
+        responded-at: (some current-block)
+      })
+    )
+    
+    (map-set player-challenge-history tx-sender
+      (merge opponent-history {
+        total-received: (+ (get total-received opponent-history) u1),
+        total-declined: (+ (get total-declined opponent-history) u1)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (cancel-challenge (challenge-id uint))
+  (let
+    (
+      (challenge (unwrap! (map-get? player-challenges challenge-id) err-challenge-not-found))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq (get challenger challenge) tx-sender) err-not-authorized)
+    (asserts! (is-eq (get status challenge) "pending") err-challenge-already-responded)
+    
+    (map-set player-challenges challenge-id
+      (merge challenge {
+        status: "cancelled",
+        responded-at: (some current-block)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (mark-challenge-expired (challenge-id uint))
+  (let
+    (
+      (challenge (unwrap! (map-get? player-challenges challenge-id) err-challenge-not-found))
+      (current-block stacks-block-height)
+      (opponent-history (default-to { total-sent: u0, total-received: u0, total-accepted: u0, total-declined: u0, total-expired: u0 } (map-get? player-challenge-history (get opponent challenge))))
+    )
+    (asserts! (is-eq (get status challenge) "pending") err-challenge-already-responded)
+    (asserts! (> current-block (get expires-at challenge)) err-invalid-game-state)
+    
+    (map-set player-challenges challenge-id
+      (merge challenge {
+        status: "expired",
+        responded-at: (some current-block)
+      })
+    )
+    
+    (map-set player-challenge-history (get opponent challenge)
+      (merge opponent-history {
+        total-expired: (+ (get total-expired opponent-history) u1)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-challenge (challenge-id uint))
+  (map-get? player-challenges challenge-id)
+)
+
+(define-read-only (get-player-active-challenges (player principal))
+  (map-get? player-active-challenges player)
+)
+
+(define-read-only (get-player-challenge-history (player principal))
+  (map-get? player-challenge-history player)
+)
+
+(define-read-only (is-challenge-expired (challenge-id uint))
+  (match (map-get? player-challenges challenge-id)
+    challenge (> stacks-block-height (get expires-at challenge))
+    false)
+)
+
+(define-read-only (get-challenge-time-remaining (challenge-id uint))
+  (match (map-get? player-challenges challenge-id)
+    challenge (if (> stacks-block-height (get expires-at challenge))
+                (some u0)
+                (some (- (get expires-at challenge) stacks-block-height)))
+    none)
 )
