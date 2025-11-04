@@ -24,6 +24,65 @@
 (define-constant err-cannot-challenge-self (err u122))
 (define-constant err-invalid-expiration (err u123))
 
+(define-constant err-name-invalid (err u130))
+(define-constant err-name-taken (err u131))
+(define-constant err-name-not-found (err u132))
+(define-constant err-name-already-set (err u133))
+
+(define-map player-names
+  principal
+  (string-ascii 40)
+)
+
+(define-map name-owners
+  (string-ascii 40)
+  principal
+)
+
+(define-public (claim-name (name (string-ascii 40)))
+  (begin
+    (asserts! (> (len name) u0) err-name-invalid)
+    (asserts! (is-none (map-get? name-owners name)) err-name-taken)
+    (asserts! (is-none (map-get? player-names tx-sender)) err-name-already-set)
+    (map-set player-names tx-sender name)
+    (map-set name-owners name tx-sender)
+    (ok true)
+  )
+)
+
+(define-public (rename (new-name (string-ascii 40)))
+  (let
+    (
+      (current-name (unwrap! (map-get? player-names tx-sender) err-name-not-found))
+    )
+    (asserts! (> (len new-name) u0) err-name-invalid)
+    (asserts! (is-none (map-get? name-owners new-name)) err-name-taken)
+    (map-delete name-owners current-name)
+    (map-set player-names tx-sender new-name)
+    (map-set name-owners new-name tx-sender)
+    (ok true)
+  )
+)
+
+(define-public (release-name)
+  (let
+    (
+      (current-name (unwrap! (map-get? player-names tx-sender) err-name-not-found))
+    )
+    (map-delete player-names tx-sender)
+    (map-delete name-owners current-name)
+    (ok true)
+  )
+)
+
+(define-read-only (resolve-name (name (string-ascii 40)))
+  (map-get? name-owners name)
+)
+
+(define-read-only (get-my-name)
+  (map-get? player-names tx-sender)
+)
+
 (define-data-var next-game-id uint u1)
 (define-data-var next-tournament-id uint u1)
 (define-data-var next-challenge-id uint u1)
